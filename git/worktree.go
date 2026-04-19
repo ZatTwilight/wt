@@ -134,7 +134,6 @@ func CreateWorktreeAndBranch(path, fromBranch string, newBranch string) error {
 		args = append(args, "--orphan")
 	}
 	cmd := exec.Command("git", args...)
-	fmt.Printf("test cmd: %s\n", cmd.String())
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -255,8 +254,6 @@ func GetWorktreeBranches(existingWorktrees []Worktree) ([]Branch, error) {
 	if err != nil {
 		return nil, err
 	}
-	fmt.Printf("test branches: %s\n", branches)
-	fmt.Printf("test existing worktrees: %s\n", existingWorktrees)
 
 	// Build a set of branch names that have worktrees (strip origin/ prefix)
 	wtBranches := make(map[string]bool)

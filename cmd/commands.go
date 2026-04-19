@@ -316,6 +316,25 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	// Handle Ctrl+X (Kill session)
+	if key == "ctrl-x" {
+		if matchedWorktree != nil {
+			name := filepath.Base(matchedWorktree.Path)
+			session, err := tmux.FindSession(name)
+			if err != nil {
+				return fmt.Errorf("finding session: %w", err)
+			}
+			if session != "" {
+				fmt.Printf("Killing tmux session: %s\n", session)
+				cmd := exec.Command("tmux", "kill-session", "-t", session)
+				cmd.Run() // ignore error
+				return nil
+			}
+		}
+		fmt.Println("Can only kill sessions, not branches")
+		return nil
+	}
+
 	// Normal selection (Enter)
 	if matchedWorktree != nil {
 		return switchToWorktree(filepath.Base(matchedWorktree.Path))
@@ -634,6 +653,7 @@ func runFzfStyledResult(input string, prompt string) (selection string, key stri
 	cmd := exec.CommandContext(ctx, "fzf",
 		"--bind", "enter:accept-or-print-query",
 		"--expect", "ctrl-d",
+		"--expect", "ctrl-x",
 		"--prompt", prompt,
 		"--border-label", "  wt  ",
 		"--ansi",
