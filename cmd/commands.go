@@ -263,7 +263,14 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 			if branch == "" {
 				branch = "detached"
 			}
-			fmt.Fprintf(&lines, "\033[32m🌳\033[0m  %-20s \033[90m(%s)\033[0m\033[1D@worktree\033[1D\033[K\n", name, branch)
+			session, err := tmux.FindSession(name)
+			if err != nil {
+				return fmt.Errorf("finding session: %w", err)
+			}
+			if session != "" {
+				name = bold(cyan(name))
+			}
+			fmt.Fprintf(&lines, "\033[32m \033[0m  %-20s \033[90m(%s)\033[0m\033[1D@worktree\033[1D\033[K\n", name, branch)
 		}
 	}
 
@@ -326,8 +333,9 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 			}
 			if session != "" {
 				fmt.Printf("Killing tmux session: %s\n", session)
-				cmd := exec.Command("tmux", "kill-session", "-t", session)
-				cmd.Run() // ignore error
+				localCmd := exec.Command("tmux", "kill-session", "-t", session)
+				localCmd.Run() // ignore error
+				runInteractive(cmd, args)
 				return nil
 			}
 		}
@@ -398,6 +406,14 @@ func deleteWorktree(wt *git.Worktree) error {
 }
 
 // Helper functions
+
+func bold(s string) string {
+	return fmt.Sprintf("\033[1m%s\033[0m", s)
+}
+
+func cyan(s string) string {
+	return fmt.Sprintf("\033[36m%s\033[0m", s)
+}
 
 func runFzf(items []string, prompt string) (string, error) {
 	if len(items) == 0 {
@@ -609,7 +625,7 @@ func stripAnsi(s string) string {
 	result = strings.ReplaceAll(result, "\033[0m", "")    // reset
 	result = strings.ReplaceAll(result, "\033[1D", "")    // move left (cursor control)
 	result = strings.ReplaceAll(result, "\033[K", "")     // clear line
-	result = strings.ReplaceAll(result, "🌳 ", "")         // tree icon
+	result = strings.ReplaceAll(result, " ", "")         // tree icon
 	result = strings.ReplaceAll(result, "⚡ ", "")         // bolt icon
 	return result
 }
