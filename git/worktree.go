@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/AlecAivazis/survey/v2"
 )
 
 // Worktree represents a git worktree
@@ -37,7 +39,7 @@ func parseWorktreeList(output string, excludeBare bool) []Worktree {
 	var inWorktree bool
 
 	for _, line := range lines {
-		if after, ok :=strings.CutPrefix(line, "worktree "); ok  {
+		if after, ok := strings.CutPrefix(line, "worktree "); ok {
 			path := after
 			current = Worktree{Path: path}
 			inWorktree = true
@@ -65,6 +67,35 @@ func GetMainBranch() (string, error) {
 	}
 
 	return strings.TrimSpace(out.String()), nil
+}
+
+func RemoveBranch(name string) error {
+	cmd := exec.Command("git", "branch", "-d", name)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	if err := cmd.Run(); err != nil {
+		if strings.Contains(out.String(), "not fully merged") {
+			// Branch is not fully merged, so we can't delete it
+			var force bool
+			confirm := &survey.Confirm{
+				Message: fmt.Sprintf("Force delete branch %s?", name),
+				Default: false,
+			}
+			if err := survey.AskOne(confirm, &force); err != nil {
+				return fmt.Errorf("confirm: %w", err)
+			}
+			if force {
+				cmd := exec.Command("git", "branch", "-D", name)
+				cmd.Run() // ignore error
+				return nil
+			}
+		}
+		return fmt.Errorf("failed to remove branch: %s", out.String())
+	}
+
+	return nil
 }
 
 type Branch struct {
@@ -124,6 +155,24 @@ func CreateWorktree(path, branch string) error {
 
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to create worktree: %s", out.String())
+	}
+
+	return nil
+}
+
+// RemoveWorktree removes a worktree at the given path
+func RemoveWorktree(path string, force bool) error {
+	args := []string{"worktree", "remove", path}
+	if force {
+		args = append(args, "--force")
+	}
+	cmd := exec.Command("git", args...)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to remove worktree: %s", out.String())
 	}
 
 	return nil

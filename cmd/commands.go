@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -276,7 +275,7 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 	}
 
 	// Run fzf
-	selected, err := runFzfStyled(lines.String(), "Select> ")
+	selected, key, err := runFzfStyledResult(lines.String(), "Select> ")
 	if err != nil {
 		return fmt.Errorf("fzf: %w", err)
 	}
@@ -286,33 +285,43 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 
 	// Parse selection (strip ansi codes and markers)
 	selected = stripAnsi(stripMarkers(selected))
+	selected = trimSequentialSpaces(strings.TrimSpace(selected))
 
 	// Determine what was selected
 	if strings.HasSuffix(selected, "WORKTREES") || strings.HasSuffix(selected, "BRANCHES") {
 		return nil // Clicked on header
 	}
 
-	// Check for item type by looking at original lines
-	selected = trimSequentialSpaces(selected)
-
-	if strings.HasSuffix(selected, "CREATE NEW WORKTREE") {
-		return runCreate(cmd, args)
-	}
-	fmt.Printf("test selected: %s\n", selected)
-
-	// Check what type it is
-	for _, wt := range worktrees {
+	// Find matching worktree
+	var matchedWorktree *git.Worktree
+	for _, wt := range filteredWorktrees {
 		name := filepath.Base(wt.Path)
 		branch := wt.Branch
 		if branch == "" {
-			branch = "(detached)"
+			branch = "detached"
 		}
 		expected := fmt.Sprintf("%s (%s)", name, branch)
 		if strings.TrimSpace(selected) == expected || strings.TrimSpace(selected) == name {
-			return switchToWorktree(name)
+			matchedWorktree = &wt
+			break
 		}
 	}
 
+	// Handle Ctrl+D (delete)
+	if key == "ctrl-d" {
+		if matchedWorktree != nil {
+			return deleteWorktree(matchedWorktree)
+		}
+		fmt.Println("Can only delete worktrees, not branches")
+		return nil
+	}
+
+	// Normal selection (Enter)
+	if matchedWorktree != nil {
+		return switchToWorktree(filepath.Base(matchedWorktree.Path))
+	}
+
+	// Must be a branch
 	for _, b := range branches {
 		expected := fmt.Sprintf("%s (%s)", b.Name, b.Ref)
 		if strings.TrimSpace(selected) == expected || strings.TrimSpace(selected) == b.Name {
@@ -320,17 +329,56 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Else custom input - create branch
 	return createBranchAndWorktree(selected)
 }
 
-// Helper functions
+// deleteWorktree prompts for confirmation and removes a worktree
+func deleteWorktree(wt *git.Worktree) error {
+	name := filepath.Base(wt.Path)
 
-func trimSequentialSpaces(s string) string {
-	// Use a regexp to replace multiple spaces with a single space
-	re := regexp.MustCompile(`\s+`)
-	return re.ReplaceAllString(s, " ")
+	// Confirm deletion
+	var confirm bool
+	prompt := &survey.Confirm{
+		Message: fmt.Sprintf("Delete worktree %s (%s)?", name, wt.Branch),
+		Default: false,
+	}
+	if err := survey.AskOne(prompt, &confirm); err != nil {
+		return fmt.Errorf("prompt: %w", err)
+	}
+	if !confirm {
+		fmt.Println("Cancelled")
+		return nil
+	}
+
+	// Kill tmux session if it exists
+	prefix := sessionPrefix()
+	sessionName := name
+	if prefix != "" {
+		sessionName = prefix + "/" + name
+	}
+	if tmux.HasSession(sessionName) {
+		fmt.Printf("Killing tmux session: %s\n", sessionName)
+		cmd := exec.Command("tmux", "kill-session", "-t", sessionName)
+		cmd.Run() // ignore error
+	}
+
+	// Remove the worktree
+	fmt.Printf("Removing worktree: %s\n", name)
+	if err := git.RemoveWorktree(wt.Path, true); err != nil {
+		return fmt.Errorf("removing worktree: %w", err)
+	}
+
+	// Remove the branch locally
+	fmt.Printf("Removing branch: %s\n", name)
+	if err := git.RemoveBranch(name); err != nil {
+		return fmt.Errorf("removing branch: %w", err)
+	}
+
+	fmt.Printf("Worktree %s removed\n", name)
+	return nil
 }
+
+// Helper functions
 
 func runFzf(items []string, prompt string) (string, error) {
 	if len(items) == 0 {
@@ -525,15 +573,6 @@ func isWorktreeSetup(root string) bool {
 	return err == nil
 }
 
-func isWorktreePath(path string) bool {
-	for _, char := range path {
-		if char == '/' {
-			return true
-		}
-	}
-	return false
-}
-
 const timeout = 60 // seconds for fzf timeout
 
 // stripAnsi removes ANSI color codes from a string
@@ -566,32 +605,63 @@ func stripMarkers(s string) string {
 	return result
 }
 
-// runFzfStyled runs fzf with styled input for the interactive picker
-func runFzfStyled(input string, prompt string) (string, error) {
+func trimSequentialSpaces(s string) string {
+	// Replace multiple spaces with a single space
+	result := make([]byte, 0, len(s))
+	prevSpace := false
+	for _, c := range s {
+		if c == ' ' {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+		result = append(result, byte(c))
+	}
+	return string(result)
+}
+
+// runFzfStyledResult runs fzf with styled input and returns both the selection and any key binding
+func runFzfStyledResult(input string, prompt string) (selection string, key string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout*time.Second)
 	defer cancel()
 
 	var buf bytes.Buffer
 	var runErr error
 
-	cmd := exec.CommandContext(ctx, "fzf", "--bind", "enter:accept-or-print-query", "--prompt", prompt, "--border-label", "  wt  ", "--ansi")
+	cmd := exec.CommandContext(ctx, "fzf",
+		"--bind", "enter:accept-or-print-query",
+		"--expect", "ctrl-d",
+		"--prompt", prompt,
+		"--border-label", "  wt  ",
+		"--ansi",
+		"--header", "\033[33mctrl-d\033[0m: delete worktree",
+	)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stdout = &buf
-	fmt.Printf("test cmd: %s\n", cmd.String())
 	runErr = cmd.Run()
 
 	if runErr != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return "", nil
+			return "", "", nil
 		}
 		if exitErr, ok := runErr.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
-			return "", nil
+			return "", "", nil
 		}
-		fmt.Printf("run err: %s\n", runErr)
-		return "", runErr
+		return "", "", runErr
 	}
 
-	return buf.String(), nil
+	// Parse output: first line is the key (empty for enter), second line is selection
+	lines := strings.SplitN(strings.TrimRight(buf.String(), "\n"), "\n", 2)
+	if len(lines) == 2 {
+		return lines[1], lines[0], nil
+	}
+	if len(lines) == 1 && lines[0] != "" {
+		return lines[0], "", nil
+	}
+	return "", "", nil
 }
 
 func escapeForShell(s string) string {
