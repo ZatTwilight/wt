@@ -12,6 +12,7 @@ import (
 
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/ZatTwilight/wt/git"
+	"github.com/ZatTwilight/wt/style"
 	"github.com/ZatTwilight/wt/tmux"
 	"github.com/spf13/cobra"
 )
@@ -267,17 +268,18 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				return fmt.Errorf("finding session: %w", err)
 			}
+			displayName := name
 			if session != "" {
-				name = bold(cyan(name))
+				displayName = style.BoldCyan(name)
 			}
-			fmt.Fprintf(&lines, "\033[32m \033[0m  %-20s \033[90m(%s)\033[0m\033[1D@worktree\033[1D\033[K\n", name, branch)
+			fmt.Fprintf(&lines, "%s  %s  %s\n", style.Green(style.IconTree), style.PadRight(displayName, 20), style.Gray("("+branch+")"))
 		}
 	}
 
 	// Branches section
 	if len(branches) > 0 {
 		for _, b := range branches {
-			fmt.Fprintf(&lines, "\033[32m⚡\033[0m  %-20s \033[90m(%s)\033[0m\033[1D@branch\033[1D\033[K\n", b.Name, b.Ref)
+			fmt.Fprintf(&lines, "%s  %s  %s\n", style.Yellow(style.IconBolt), style.PadRight(b.Name, 20), style.Gray("("+b.Ref+")"))
 		}
 	}
 
@@ -291,7 +293,7 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 	}
 
 	// Parse selection (strip ansi codes and markers)
-	selected = stripAnsi(stripMarkers(selected))
+	selected = style.Strip(strings.TrimSpace(selected))
 	selected = trimSequentialSpaces(strings.TrimSpace(selected))
 
 	// Determine what was selected
@@ -406,14 +408,6 @@ func deleteWorktree(wt *git.Worktree) error {
 }
 
 // Helper functions
-
-func bold(s string) string {
-	return fmt.Sprintf("\033[1m%s\033[0m", s)
-}
-
-func cyan(s string) string {
-	return fmt.Sprintf("\033[36m%s\033[0m", s)
-}
 
 func runFzf(items []string, prompt string) (string, error) {
 	if len(items) == 0 {
@@ -610,36 +604,6 @@ func isWorktreeSetup(root string) bool {
 
 const timeout = 60 // seconds for fzf timeout
 
-// stripAnsi removes ANSI color codes from a string
-func stripAnsi(s string) string {
-	// Simple ansi stripper for common codes
-	result := s
-	result = strings.ReplaceAll(result, "\033[32m", "")   // green
-	result = strings.ReplaceAll(result, "\033[33m", "")   // yellow
-	result = strings.ReplaceAll(result, "\033[36m", "")   // cyan
-	result = strings.ReplaceAll(result, "\033[35m", "")   // magenta
-	result = strings.ReplaceAll(result, "\033[90m", "")   // bright black/gray
-	result = strings.ReplaceAll(result, "\033[1;36m", "") // bold cyan
-	result = strings.ReplaceAll(result, "\033[1;33m", "") // bold yellow
-	result = strings.ReplaceAll(result, "\033[1;35m", "") // bold magenta
-	result = strings.ReplaceAll(result, "\033[0m", "")    // reset
-	result = strings.ReplaceAll(result, "\033[1D", "")    // move left (cursor control)
-	result = strings.ReplaceAll(result, "\033[K", "")     // clear line
-	result = strings.ReplaceAll(result, " ", "")         // tree icon
-	result = strings.ReplaceAll(result, "⚡ ", "")         // bolt icon
-	return result
-}
-
-// stripMarkers removes the hidden markers from fzf input
-func stripMarkers(s string) string {
-	// The markers we used: @worktree, @branch, @create
-	result := s
-	result = strings.ReplaceAll(result, "@worktree", "")
-	result = strings.ReplaceAll(result, "@branch", "")
-	result = strings.ReplaceAll(result, "@create", "")
-	return result
-}
-
 func trimSequentialSpaces(s string) string {
 	// Replace multiple spaces with a single space
 	result := make([]byte, 0, len(s))
@@ -673,7 +637,7 @@ func runFzfStyledResult(input string, prompt string) (selection string, key stri
 		"--prompt", prompt,
 		"--border-label", "  wt  ",
 		"--ansi",
-		"--header", "\033[33mctrl-d\033[0m: delete worktree",
+		"--header", style.Dim(style.Magenta("ctrl-d"))+style.Dim(": delete worktree ")+style.Dim(style.Magenta("ctrl-x"))+style.Dim(": kill session"),
 	)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stdout = &buf
