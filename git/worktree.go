@@ -37,16 +37,15 @@ func parseWorktreeList(output string, excludeBare bool) []Worktree {
 	var inWorktree bool
 
 	for _, line := range lines {
-		if strings.HasPrefix(line, "worktree ") {
-			path := strings.TrimPrefix(line, "worktree ")
-			// Skip bare repo if requested
-			if excludeBare && strings.HasSuffix(path, ".bare") {
-				continue
-			}
+		if after, ok :=strings.CutPrefix(line, "worktree "); ok  {
+			path := after
 			current = Worktree{Path: path}
 			inWorktree = true
 		} else if inWorktree && strings.HasPrefix(line, "branch ") {
 			current.Branch = strings.TrimPrefix(line, "branch ")
+		} else if line == "bare" && excludeBare {
+			inWorktree = false
+			continue
 		} else if line == "" && inWorktree {
 			worktrees = append(worktrees, current)
 			inWorktree = false
@@ -56,9 +55,26 @@ func parseWorktreeList(output string, excludeBare bool) []Worktree {
 	return worktrees
 }
 
+func GetMainBranch() (string, error) {
+	cmd := exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("failed to get current branch: %w", err)
+	}
+
+	return strings.TrimSpace(out.String()), nil
+}
+
+type Branch struct {
+	Name string
+	Ref  string
+}
+
 // GetBranches returns all local and remote branches
-func GetBranches() ([]string, error) {
-	cmd := exec.Command("git", "branch", "-a", "--format=%(refname:short)")
+func GetBranches() ([]Branch, error) {
+	cmd := exec.Command("git", "branch", "-a", "--format=%(refname):%(refname:short)")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -68,7 +84,35 @@ func GetBranches() ([]string, error) {
 	}
 
 	branches := strings.Split(strings.TrimSpace(out.String()), "\n")
-	return branches, nil
+	var parsed []Branch
+	for _, b := range branches {
+		parts := strings.Split(b, ":")
+		if len(parts) == 2 {
+			parsed = append(parsed, Branch{Name: parts[1], Ref: parts[0]})
+		}
+	}
+	return parsed, nil
+}
+
+func CreateWorktreeAndBranch(path, fromBranch string, newBranch string) error {
+	var args []string
+	args = append(args, "worktree", "add", "-b", newBranch, path)
+	if fromBranch != "" {
+		args = append(args, fromBranch)
+	} else {
+		args = append(args, "--orphan")
+	}
+	cmd := exec.Command("git", args...)
+	fmt.Printf("test cmd: %s\n", cmd.String())
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to create worktree: %s", out.String())
+	}
+
+	return nil
 }
 
 // CreateWorktree creates a new worktree
@@ -113,8 +157,10 @@ func GetCurrentBranch() (string, error) {
 }
 
 // GetWorktreeRoot returns the path to the bare repo that contains this worktree
+// It detects worktree setups by checking if git-dir points to a parent with multiple worktrees
 func GetWorktreeRoot() (string, error) {
-	cmd := exec.Command("git", "rev-parse", "--git-dir")
+	// Get the git directory
+	cmd := exec.Command("git", "rev-parse", "--git-common-dir")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 
@@ -123,18 +169,79 @@ func GetWorktreeRoot() (string, error) {
 	}
 
 	gitDir := strings.TrimSpace(out.String())
-	// If gitDir ends with .bare, the parent is the worktree root
-	if strings.HasSuffix(gitDir, ".bare") {
-		return strings.TrimSuffix(gitDir, ".bare"), nil
-	}
+	return gitDir, nil
+}
 
-	// Otherwise we're in a regular repo, return current directory
-	cmd = exec.Command("git", "rev-parse", "--show-toplevel")
-	out.Reset()
+// IsWorktreeSetup returns true if we're in a worktree-based repo (not a regular clone)
+func IsWorktreeSetup() bool {
+	// Check by looking for .bare or multiple worktrees
+	cmd := exec.Command("git", "worktree", "list")
+	var out bytes.Buffer
 	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("failed to get repo root: %w", err)
+	cmd.Run()
+
+	lines := strings.Split(out.String(), "\n")
+	worktreeCount := 0
+	var barePath string
+
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		// Check if path ends with .bare
+		parts := strings.Fields(line)
+		if len(parts) > 0 && strings.HasSuffix(parts[0], ".bare") {
+			barePath = parts[0]
+		}
+		worktreeCount++
 	}
 
-	return strings.TrimSpace(out.String()), nil
+	// It's a worktree setup if we have a .bare path or more than 1 worktree
+	return barePath != "" || worktreeCount > 1
+}
+
+// GetWorktreeBranches returns branches that don't have corresponding worktrees
+func GetWorktreeBranches(existingWorktrees []Worktree) ([]Branch, error) {
+	branches, err := GetBranches()
+	if err != nil {
+		return nil, err
+	}
+	fmt.Printf("test branches: %s\n", branches)
+	fmt.Printf("test existing worktrees: %s\n", existingWorktrees)
+
+	// Build a set of branch names that have worktrees (strip origin/ prefix)
+	wtBranches := make(map[string]bool)
+	for _, wt := range existingWorktrees {
+		if wt.Branch != "" {
+			wtBranches[wt.Branch] = true
+			// Also add without origin/ prefix
+			wtBranches[strings.TrimPrefix(wt.Branch, "origin/")] = true
+		}
+	}
+
+	// Filter branches
+	var filtered []Branch
+	seen := make(map[string]bool)
+
+	for _, b := range branches {
+		// Skip if already have this branch (dedup)
+		if seen[b.Ref] {
+			continue
+		}
+		seen[b.Ref] = true
+
+		// Skip if this branch has a worktree
+		if wtBranches[b.Ref] {
+			continue
+		}
+
+		// Also skip origin/HEAD (usually origin/main)
+		if strings.Contains(b.Ref, "origin/HEAD") {
+			continue
+		}
+
+		filtered = append(filtered, b)
+	}
+
+	return filtered, nil
 }

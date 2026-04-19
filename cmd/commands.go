@@ -1,224 +1,602 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/AlecAivazis/survey/v2"
-	"github.com/kait/wt/fzf"
-	"github.com/kait/wt/git"
-	"github.com/kait/wt/tmux"
+	"github.com/ZatTwilight/wt/git"
+	"github.com/ZatTwilight/wt/tmux"
+	"github.com/spf13/cobra"
 )
 
-// Switch allows switching between existing worktrees
-func Switch() {
+// runSwitch switches to an existing worktree
+func runSwitch(cmd *cobra.Command, args []string) error {
 	worktrees, err := git.ListWorktrees(true) // exclude bare
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error listing worktrees: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("listing worktrees: %w", err)
 	}
 
 	if len(worktrees) == 0 {
 		fmt.Println("No worktrees found")
-		os.Exit(0)
+		return nil
 	}
 
-	// Format for fzf display: "name [branch] /path/to/worktree"
+	// Format for fzf display
 	var items []string
 	for _, wt := range worktrees {
 		name := filepath.Base(wt.Path)
-		items = append(items, fmt.Sprintf("%s\t%s\t%s", name, wt.Branch, wt.Path))
+		path := wt.Path
+		branch := wt.Branch
+		if branch == "" {
+			branch = "(detached)"
+		}
+		items = append(items, fmt.Sprintf("%s\t%s\t%s", name, branch, path))
 	}
 
-	// Use fzf for selection
-	selected, err := fzf.PickWithDefault("Switch> ", "", items)
+	// Run fzf
+	selected, err := runFzf(items, "Switch worktree> ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("fzf: %w", err)
 	}
-
 	if selected == "" {
 		fmt.Println("Cancelled")
-		os.Exit(0)
+		return nil
 	}
 
-	// Parse the selection (tab-separated)
+	// Parse selection
 	parts := strings.Split(selected, "\t")
 	if len(parts) < 3 {
-		fmt.Fprintf(os.Stderr, "Invalid selection format\n")
-		os.Exit(1)
+		return fmt.Errorf("invalid selection")
 	}
 
 	name := parts[0]
 	path := parts[2]
 
-	// Determine session name (include repo prefix if worktree root has .bare)
-	worktreeRoot, _ := git.GetWorktreeRoot()
-	barePath := filepath.Join(worktreeRoot, ".bare")
-	if _, err := os.Stat(barePath); err == nil {
-		// We're in a worktree setup, namespace by repo
-		parentDir := filepath.Base(worktreeRoot)
-		name = fmt.Sprintf("%s/%s", parentDir, name)
+	// Add session prefix if worktree setup
+	prefix := sessionPrefix()
+	if prefix != "" {
+		name = prefix + "/" + name
 	}
 
-	if err := tmux.OpenSession(name, path); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
+	fmt.Printf("Switching to %s at %s\n", name, path)
+	return tmux.OpenSession(name, path)
 }
 
-// Create guides the user through creating a new worktree
-func Create() {
-	// Get the worktree root (bare repo directory)
+// runCreate creates a new worktree
+func runCreate(cmd *cobra.Command, args []string) error {
+	// Get worktree root
 	worktreeRoot, err := git.GetWorktreeRoot()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("getting worktree root: %w", err)
 	}
 
-	// Check if we're in a worktree setup
-	isWorktreeSetup := false
-	barePath := filepath.Join(worktreeRoot, ".bare")
-	if _, err := os.Stat(barePath); err == nil {
-		isWorktreeSetup = true
-	}
+	// Determine if worktree setup (has .bare)
+	worktreeSetup := isWorktreeSetup(worktreeRoot)
 
-	// 1. Get current branch as default name suggestion
+	// Get current branch for defaults
 	currentBranch, _ := git.GetCurrentBranch()
-	defaultName := strings.TrimPrefix(currentBranch, "origin/")
+	if currentBranch == "" {
+		currentBranch = "main"
+	}
 
-	// 1. Ask for worktree name
+	// Collect branches
+	branches, err := git.GetBranches()
+	if err != nil {
+		return fmt.Errorf("getting branches: %w", err)
+	}
+
+	// Ask for worktree name
+	var name string
+	prompt := &survey.Input{
+		Message: "Worktree name:",
+		Default: currentBranch,
+	}
+	if err := survey.AskOne(prompt, &name); err != nil {
+		return fmt.Errorf("prompt: %w", err)
+	}
+	if name == "" {
+		fmt.Println("Cancelled")
+		return nil
+	}
+
+	// Ask for base branch
+	baseBranch := currentBranch
+	if len(args) > 0 {
+		baseBranch = args[0]
+	} else {
+		var input []string
+		for _, b := range branches {
+			input = append(input, b.Name)
+		}
+		selected, err := runFzf(input, "Base branch> ")
+		if err != nil {
+			return fmt.Errorf("branch picker: %w", err)
+		}
+		if selected != "" {
+			baseBranch = selected
+		}
+	}
+
+	// Ask if creating new branch
+	var createNew bool
+	confirm := &survey.Confirm{
+		Message: fmt.Sprintf("Create new branch from %s?", baseBranch),
+		Default: false,
+	}
+	if err := survey.AskOne(confirm, &createNew); err != nil {
+		return fmt.Errorf("confirm: %w", err)
+	}
+
+	branch := baseBranch
+	if createNew {
+		var newName string
+		prompt := &survey.Input{
+			Message: "New branch name:",
+			Default: name,
+		}
+		if err := survey.AskOne(prompt, &newName); err != nil {
+			return fmt.Errorf("new branch name: %w", err)
+		}
+		if newName == "" {
+			fmt.Println("Cancelled")
+			return nil
+		}
+
+		fmt.Printf("Creating branch %s from %s\n", newName, baseBranch)
+		if err := git.CreateBranch(newName, baseBranch); err != nil {
+			return fmt.Errorf("creating branch: %w", err)
+		}
+		branch = newName
+	}
+
+	// Create worktree
+	worktreePath := filepath.Join(worktreeRoot, name)
+	fmt.Printf("Creating worktree at %s\n", worktreePath)
+
+	if err := git.CreateWorktree(worktreePath, branch); err != nil {
+		return fmt.Errorf("creating worktree: %w", err)
+	}
+
+	// Add .bare marker
+	exec.Command("touch", filepath.Join(worktreePath, ".bare")).Run()
+
+	// Determine session name
+	sessionName := name
+	if worktreeSetup {
+		repoName := filepath.Base(worktreeRoot)
+		sessionName = fmt.Sprintf("%s/%s", repoName, name)
+	}
+
+	// Create and switch to tmux session
+	fmt.Printf("Creating tmux session: %s\n", sessionName)
+	if err := tmux.CreateSession(sessionName, worktreePath); err != nil {
+		return fmt.Errorf("creating tmux session: %w", err)
+	}
+
+	return tmux.OpenSession(sessionName, worktreePath)
+}
+
+// runList lists all worktrees
+func runList(cmd *cobra.Command, args []string) error {
+	worktrees, err := git.ListWorktrees(true)
+	if err != nil {
+		return fmt.Errorf("listing worktrees: %w", err)
+	}
+
+	if len(worktrees) == 0 {
+		fmt.Println("No worktrees found")
+		return nil
+	}
+
+	prefix := sessionPrefix()
+
+	fmt.Println("Worktrees:")
+	fmt.Println("─────────")
+	for _, wt := range worktrees {
+		name := filepath.Base(wt.Path)
+		if prefix != "" {
+			name = prefix + "/" + name
+		}
+
+		branch := wt.Branch
+		if branch == "" {
+			branch = "(detached)"
+		}
+
+		status := "   "
+		if tmux.HasSession(name) {
+			status = "tmux"
+		}
+
+		fmt.Printf("  %-30s %-20s %s\n", name, branch, status)
+	}
+
+	return nil
+}
+
+// runInteractive shows the main fuzzy picker with worktrees, branches, and create option
+func runInteractive(cmd *cobra.Command, args []string) error {
+	// Get current directory to hide current worktree
+	currentDir, _ := os.Getwd()
+
+	// Collect worktrees (exclude bare repo itself)
+	worktrees, err := git.ListWorktrees(true)
+	if err != nil {
+		return fmt.Errorf("listing worktrees: %w", err)
+	}
+
+	// Filter worktrees: remove bare repo and current worktree
+	var filteredWorktrees []git.Worktree
+	for _, wt := range worktrees {
+		// Skip if this is the bare repo directory (parent of worktrees)
+		if strings.HasSuffix(wt.Path, "/.bare") || wt.Path == "" {
+			continue
+		}
+		// Skip if this is the current worktree
+		if wt.Path == currentDir {
+			continue
+		}
+		filteredWorktrees = append(filteredWorktrees, wt)
+	}
+
+	// Get branches that don't have worktrees yet
+	branches, err := git.GetWorktreeBranches(worktrees)
+	if err != nil {
+		return fmt.Errorf("getting branches: %w", err)
+	}
+
+	// Build fzf input
+	var lines bytes.Buffer
+
+	// Worktrees section
+	if len(filteredWorktrees) > 0 {
+		for _, wt := range filteredWorktrees {
+			name := filepath.Base(wt.Path)
+			branch := wt.Branch
+			if branch == "" {
+				branch = "detached"
+			}
+			fmt.Fprintf(&lines, "\033[32m🌳\033[0m  %-20s \033[90m(%s)\033[0m\033[1D@worktree\033[1D\033[K\n", name, branch)
+		}
+	}
+
+	// Branches section
+	if len(branches) > 0 {
+		for _, b := range branches {
+			fmt.Fprintf(&lines, "\033[32m⚡\033[0m  %-20s \033[90m(%s)\033[0m\033[1D@branch\033[1D\033[K\n", b.Name, b.Ref)
+		}
+	}
+
+	// Run fzf
+	selected, err := runFzfStyled(lines.String(), "Select> ")
+	if err != nil {
+		return fmt.Errorf("fzf: %w", err)
+	}
+	if selected == "" {
+		return nil
+	}
+
+	// Parse selection (strip ansi codes and markers)
+	selected = stripAnsi(stripMarkers(selected))
+
+	// Determine what was selected
+	if strings.HasSuffix(selected, "WORKTREES") || strings.HasSuffix(selected, "BRANCHES") {
+		return nil // Clicked on header
+	}
+
+	// Check for item type by looking at original lines
+	selected = trimSequentialSpaces(selected)
+
+	if strings.HasSuffix(selected, "CREATE NEW WORKTREE") {
+		return runCreate(cmd, args)
+	}
+	fmt.Printf("test selected: %s\n", selected)
+
+	// Check what type it is
+	for _, wt := range worktrees {
+		name := filepath.Base(wt.Path)
+		branch := wt.Branch
+		if branch == "" {
+			branch = "(detached)"
+		}
+		expected := fmt.Sprintf("%s (%s)", name, branch)
+		if strings.TrimSpace(selected) == expected || strings.TrimSpace(selected) == name {
+			return switchToWorktree(name)
+		}
+	}
+
+	for _, b := range branches {
+		expected := fmt.Sprintf("%s (%s)", b.Name, b.Ref)
+		if strings.TrimSpace(selected) == expected || strings.TrimSpace(selected) == b.Name {
+			return createFromBranch(b)
+		}
+	}
+
+	// Else custom input - create branch
+	return createBranchAndWorktree(selected)
+}
+
+// Helper functions
+
+func trimSequentialSpaces(s string) string {
+	// Use a regexp to replace multiple spaces with a single space
+	re := regexp.MustCompile(`\s+`)
+	return re.ReplaceAllString(s, " ")
+}
+
+func runFzf(items []string, prompt string) (string, error) {
+	if len(items) == 0 {
+		return "", nil
+	}
+
+	input := strings.Join(items, "\n")
+	ctx, cancel := context.WithTimeout(context.Background(), timeout*time.Second)
+	defer cancel()
+
+	var buf bytes.Buffer
+	var runErr error
+
+	if os.Getenv("TMUX") != "" {
+		cmd := exec.CommandContext(ctx, "fzf-tmux", "-w", "80%", "-h", "60%",
+			"--prompt", prompt, "--border-label", "  wt  ")
+		cmd.Stdin = strings.NewReader(input)
+		cmd.Stdout = &buf
+		runErr = cmd.Run()
+	} else {
+		cmd := exec.CommandContext(ctx, "bash", "-c",
+			fmt.Sprintf("fzf --prompt '%s' --height 60%% --border-label ' wt ' <<< %s",
+				prompt, escapeForShell(input)))
+		cmd.Stdout = &buf
+		runErr = cmd.Run()
+	}
+
+	if runErr != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", nil
+		}
+		if exitErr, ok := runErr.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+			return "", nil
+		}
+		return "", runErr
+	}
+
+	return strings.TrimSpace(buf.String()), nil
+}
+
+func switchToWorktree(name string) error {
+	worktrees, err := git.ListWorktrees(true)
+	if err != nil {
+		return err
+	}
+
+	for _, wt := range worktrees {
+		if filepath.Base(wt.Path) == name {
+			prefix := sessionPrefix()
+			sessionName := name
+			if prefix != "" {
+				sessionName = prefix + "/" + name
+			}
+
+			fmt.Printf("Switching to %s at %s\n", sessionName, wt.Path)
+			return tmux.OpenSession(sessionName, wt.Path)
+		}
+	}
+
+	return fmt.Errorf("worktree not found: %s", name)
+}
+
+func createBranchAndWorktree(branchName string) error {
+	branchName = strings.TrimSpace(branchName)
+	// Get worktree root
+	worktreeRoot, err := git.GetWorktreeRoot()
+	if err != nil {
+		return fmt.Errorf("getting worktree root: %w", err)
+	}
+	worktreeSetup := isWorktreeSetup(worktreeRoot)
+	worktreePath := filepath.Join(worktreeRoot, branchName)
+
+	mainBranch, err := git.GetMainBranch()
+	if err != nil {
+		return fmt.Errorf("getting main branch: %w", err)
+	}
+
+	if err := git.CreateWorktreeAndBranch(worktreePath, mainBranch, branchName); err != nil {
+		return fmt.Errorf("creating worktree: %w", err)
+	}
+
+	// Session name
+	sessionName := branchName
+	if worktreeSetup {
+		repoName := filepath.Base(worktreeRoot)
+		sessionName = fmt.Sprintf("%s/%s", repoName, branchName)
+	}
+
+	// Create and switch to tmux session
+	fmt.Printf("Creating tmux session: %s\n", sessionName)
+	if err := tmux.CreateSession(sessionName, worktreePath); err != nil {
+		return fmt.Errorf("creating tmux session: %w", err)
+	}
+
+	return tmux.OpenSession(sessionName, worktreePath)
+}
+
+func createFromBranch(branch git.Branch) error {
+	// Get worktree root
+	worktreeRoot, err := git.GetWorktreeRoot()
+	if err != nil {
+		return fmt.Errorf("getting worktree root: %w", err)
+	}
+
+	worktreeSetup := isWorktreeSetup(worktreeRoot)
+
+	// Ask for worktree name
+	defaultName := branch.Name
 	var name string
 	prompt := &survey.Input{
 		Message: "Worktree name:",
 		Default: defaultName,
 	}
 	if err := survey.AskOne(prompt, &name); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("prompt: %w", err)
 	}
-
 	if name == "" {
 		fmt.Println("Cancelled")
-		os.Exit(0)
+		return nil
 	}
 
-	// 2. Pick base branch
-	branches, err := git.GetBranches()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error getting branches: %v\n", err)
-		os.Exit(1)
-	}
-
-	selectedBranch, err := fzf.PickBranch(branches)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-
-	if selectedBranch == "" {
-		// User cancelled, use main as fallback
-		selectedBranch = "main"
-	}
-
-	// 3. Ask if they want to create a new branch
-	var createNewBranch bool
+	// Confirm or ask for new branch
+	var createNew bool
 	confirm := &survey.Confirm{
-		Message: "Create new branch from " + selectedBranch + "?",
+		Message: fmt.Sprintf("Create new branch from %s?", branch.Name),
 		Default: false,
 	}
-	if err := survey.AskOne(confirm, &createNewBranch); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+	if err := survey.AskOne(confirm, &createNew); err != nil {
+		return fmt.Errorf("confirm: %w", err)
 	}
 
-	branch := selectedBranch
-	if createNewBranch {
-		// Ask for new branch name
-		var newBranchName string
+	useBranch := branch.Name
+	worktreePath := filepath.Join(worktreeRoot, name)
+	fmt.Printf("Creating worktree at %s\n", worktreePath)
+
+	if createNew {
+		var newName string
 		prompt := &survey.Input{
 			Message: "New branch name:",
 			Default: name,
 		}
-		if err := survey.AskOne(prompt, &newBranchName); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+		if err := survey.AskOne(prompt, &newName); err != nil {
+			return fmt.Errorf("new branch: %w", err)
+		}
+		if newName == "" {
+			fmt.Println("Cancelled")
+			return nil
 		}
 
-		if err := git.CreateBranch(newBranchName, selectedBranch); err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating branch: %v\n", err)
-			os.Exit(1)
+		useBranch = newName
+		if err := git.CreateWorktreeAndBranch(worktreePath, branch.Ref, useBranch); err != nil {
+			return fmt.Errorf("creating worktree: %w", err)
 		}
-		branch = newBranchName
+	} else {
+		if err := git.CreateWorktree(worktreePath, useBranch); err != nil {
+			return fmt.Errorf("creating worktree: %w", err)
+		}
 	}
 
-	// 4. Calculate full path
-	worktreePath := filepath.Join(worktreeRoot, name)
-
-	// 5. Create the worktree
-	fmt.Printf("Creating worktree at %s from branch %s\n", worktreePath, branch)
-	if err := git.CreateWorktree(worktreePath, branch); err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating worktree: %v\n", err)
-		os.Exit(1)
-	}
-
-	// 6. Add .bare marker for sesh
-	cmd := exec.Command("touch", filepath.Join(worktreePath, ".bare"))
-	cmd.Run()
-
-	// 7. Determine session name
+	// Session name
 	sessionName := name
-	if isWorktreeSetup {
+	if worktreeSetup {
 		repoName := filepath.Base(worktreeRoot)
 		sessionName = fmt.Sprintf("%s/%s", repoName, name)
 	}
 
-	// 8. Create tmux session
+	// Create and switch to tmux session
 	fmt.Printf("Creating tmux session: %s\n", sessionName)
 	if err := tmux.CreateSession(sessionName, worktreePath); err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating tmux session: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("creating tmux session: %w", err)
 	}
 
-	// 9. Switch to the session
-	if err := tmux.OpenSession(sessionName, worktreePath); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
+	return tmux.OpenSession(sessionName, worktreePath)
 }
 
-// List displays all worktrees
-func List() {
-	worktrees, err := git.ListWorktrees(true) // exclude bare
+func sessionPrefix() string {
+	worktreeRoot, err := git.GetWorktreeRoot()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error listing worktrees: %v\n", err)
-		os.Exit(1)
+		return ""
 	}
 
-	if len(worktrees) == 0 {
-		fmt.Println("No worktrees found")
-		return
+	barePath := filepath.Join(worktreeRoot, ".bare")
+	if _, err := os.Stat(barePath); err == nil {
+		return filepath.Base(worktreeRoot)
 	}
+	return ""
+}
 
-	fmt.Println("Worktrees:")
-	fmt.Println("─────────")
-	for _, wt := range worktrees {
-		name := filepath.Base(wt.Path)
-		worktreeRoot, _ := git.GetWorktreeRoot()
-		barePath := filepath.Join(worktreeRoot, ".bare")
-		if _, err := os.Stat(barePath); err == nil {
-			parentDir := filepath.Base(worktreeRoot)
-			name = fmt.Sprintf("%s/%s", parentDir, name)
+func isWorktreeSetup(root string) bool {
+	barePath := filepath.Join(root, ".bare")
+	_, err := os.Stat(barePath)
+	return err == nil
+}
+
+func isWorktreePath(path string) bool {
+	for _, char := range path {
+		if char == '/' {
+			return true
 		}
-
-		hasSession := "  "
-		if tmux.HasSession(name) {
-			hasSession = "tmux"
-		}
-
-		fmt.Printf("  %s [%s] %s\n", name, wt.Branch, hasSession)
 	}
+	return false
+}
+
+const timeout = 60 // seconds for fzf timeout
+
+// stripAnsi removes ANSI color codes from a string
+func stripAnsi(s string) string {
+	// Simple ansi stripper for common codes
+	result := s
+	result = strings.ReplaceAll(result, "\033[32m", "")   // green
+	result = strings.ReplaceAll(result, "\033[33m", "")   // yellow
+	result = strings.ReplaceAll(result, "\033[36m", "")   // cyan
+	result = strings.ReplaceAll(result, "\033[35m", "")   // magenta
+	result = strings.ReplaceAll(result, "\033[90m", "")   // bright black/gray
+	result = strings.ReplaceAll(result, "\033[1;36m", "") // bold cyan
+	result = strings.ReplaceAll(result, "\033[1;33m", "") // bold yellow
+	result = strings.ReplaceAll(result, "\033[1;35m", "") // bold magenta
+	result = strings.ReplaceAll(result, "\033[0m", "")    // reset
+	result = strings.ReplaceAll(result, "\033[1D", "")    // move left (cursor control)
+	result = strings.ReplaceAll(result, "\033[K", "")     // clear line
+	result = strings.ReplaceAll(result, "🌳 ", "")         // tree icon
+	result = strings.ReplaceAll(result, "⚡ ", "")         // bolt icon
+	return result
+}
+
+// stripMarkers removes the hidden markers from fzf input
+func stripMarkers(s string) string {
+	// The markers we used: @worktree, @branch, @create
+	result := s
+	result = strings.ReplaceAll(result, "@worktree", "")
+	result = strings.ReplaceAll(result, "@branch", "")
+	result = strings.ReplaceAll(result, "@create", "")
+	return result
+}
+
+// runFzfStyled runs fzf with styled input for the interactive picker
+func runFzfStyled(input string, prompt string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout*time.Second)
+	defer cancel()
+
+	var buf bytes.Buffer
+	var runErr error
+
+	cmd := exec.CommandContext(ctx, "fzf", "--bind", "enter:accept-or-print-query", "--prompt", prompt, "--border-label", "  wt  ", "--ansi")
+	cmd.Stdin = strings.NewReader(input)
+	cmd.Stdout = &buf
+	fmt.Printf("test cmd: %s\n", cmd.String())
+	runErr = cmd.Run()
+
+	if runErr != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", nil
+		}
+		if exitErr, ok := runErr.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+			return "", nil
+		}
+		fmt.Printf("run err: %s\n", runErr)
+		return "", runErr
+	}
+
+	return buf.String(), nil
+}
+
+func escapeForShell(s string) string {
+	// Basic escaping for shell input
+	s = strings.ReplaceAll(s, "\\", "\\\\")
+	s = strings.ReplaceAll(s, "'", "'\\''")
+	return s
 }
