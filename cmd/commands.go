@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"slices"
 	"bytes"
 	"context"
 	"fmt"
@@ -276,10 +277,27 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// Build list of existing local branch names
+	allBranches, err := git.GetBranches()
+	if err != nil {
+		return fmt.Errorf("getting branches: %w", err)
+	}
+	existingBranches := []string{}
+	for _, b := range allBranches {
+		if !strings.HasPrefix(b.Ref, "refs/remotes/") {
+			existingBranches = append(existingBranches, b.Name)
+		}
+	}
+
 	// Branches section
 	if len(branches) > 0 {
 		for _, b := range branches {
-			fmt.Fprintf(&lines, "%s  %s  %s\n", style.Yellow(style.IconBolt), style.PadRight(b.Name, 20), style.Gray("("+b.Ref+")"))
+			// Label as local or remote
+			branchType := "local"
+			if strings.HasPrefix(b.Ref, "refs/remotes/") {
+				branchType = "remote"
+			}
+			fmt.Fprintf(&lines, "%s  %s  %s%s\n", style.Yellow(style.IconBolt), style.PadRight(b.Name, 20), style.Gray("("+b.Ref+")"), style.Gray("["+branchType+"]"))
 		}
 	}
 
@@ -295,11 +313,6 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 	// Parse selection (strip ansi codes and markers)
 	selected = style.Strip(strings.TrimSpace(selected))
 	selected = trimSequentialSpaces(strings.TrimSpace(selected))
-
-	// Determine what was selected
-	if strings.HasSuffix(selected, "WORKTREES") || strings.HasSuffix(selected, "BRANCHES") {
-		return nil // Clicked on header
-	}
 
 	// Find matching worktree
 	var matchedWorktree *git.Worktree
@@ -353,8 +366,8 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 	// Must be a branch
 	for _, b := range branches {
 		expected := fmt.Sprintf("%s (%s)", b.Name, b.Ref)
-		if strings.TrimSpace(selected) == expected || strings.TrimSpace(selected) == b.Name {
-			return createFromBranch(b)
+		if strings.HasPrefix(strings.TrimSpace(selected), expected)|| strings.TrimSpace(selected) == b.Name {
+			return createFromBranch(b, existingBranches)
 		}
 	}
 
@@ -505,7 +518,7 @@ func createBranchAndWorktree(branchName string) error {
 	return tmux.OpenSession(sessionName, worktreePath)
 }
 
-func createFromBranch(branch git.Branch) error {
+func createFromBranch(branch git.Branch, existingBranches []string) error {
 	// Get worktree root
 	worktreeRoot, err := git.GetWorktreeRoot()
 	if err != nil {
@@ -513,74 +526,217 @@ func createFromBranch(branch git.Branch) error {
 	}
 
 	worktreeSetup := isWorktreeSetup(worktreeRoot)
+	isRemoteBranch := strings.HasPrefix(branch.Ref, "refs/remotes/")
 
-	// Ask for worktree name
-	defaultName := branch.Name
-	var name string
-	prompt := &survey.Input{
-		Message: "Worktree name:",
-		Default: defaultName,
-	}
-	if err := survey.AskOne(prompt, &name); err != nil {
-		return fmt.Errorf("prompt: %w", err)
-	}
-	if name == "" {
-		fmt.Println("Cancelled")
-		return nil
-	}
+	// For remote branches, check if local already exists
+	if isRemoteBranch {
+		// Strip "origin/" prefix to get base name
+		baseName := strings.TrimPrefix(branch.Name, "origin/")
 
-	// Confirm or ask for new branch
-	var createNew bool
-	confirm := &survey.Confirm{
-		Message: fmt.Sprintf("Create new branch from %s?", branch.Name),
-		Default: false,
-	}
-	if err := survey.AskOne(confirm, &createNew); err != nil {
-		return fmt.Errorf("confirm: %w", err)
-	}
+		// Check if local branch exists
+		localExists := slices.Contains(existingBranches, baseName)
+		fmt.Println("localExists", localExists)
+		fmt.Println("baseName", baseName)
+		fmt.Println("existingBranches", existingBranches)
 
-	useBranch := branch.Name
-	worktreePath := filepath.Join(worktreeRoot, name)
-	fmt.Printf("Creating worktree at %s\n", worktreePath)
+		if localExists {
+			// Find next available suffix (-2, -3, etc.)
+			suffix := 2
+			defaultNewName := fmt.Sprintf("%s-%d", baseName, suffix)
+			for {
+				exists := slices.Contains(existingBranches, defaultNewName)
+				if !exists {
+					break
+				}
+				suffix++
+				defaultNewName = fmt.Sprintf("%s-%d", baseName, suffix)
+			}
 
-	if createNew {
-		var newName string
+			// Ask for new branch name with auto-suggested default
+			var newBranchName string
+			prompt := &survey.Input{
+				Message: fmt.Sprintf("Local '%s' exists. New branch name:", baseName),
+				Default: defaultNewName,
+			}
+			if err := survey.AskOne(prompt, &newBranchName); err != nil {
+				return fmt.Errorf("prompt: %w", err)
+			}
+			if newBranchName == "" {
+				fmt.Println("Cancelled")
+				return nil
+			}
+
+			// Use the remote as base, create new branch
+			// Ask for worktree name
+			var name string
+			prompt2 := &survey.Input{
+				Message: "Worktree name:",
+				Default: newBranchName,
+			}
+			if err := survey.AskOne(prompt2, &name); err != nil {
+				return fmt.Errorf("prompt: %w", err)
+			}
+			if name == "" {
+				fmt.Println("Cancelled")
+				return nil
+			}
+
+			worktreePath := filepath.Join(worktreeRoot, name)
+			fmt.Printf("Creating worktree at %s from %s\n", worktreePath, branch.Name)
+
+			if err := git.CreateWorktreeAndBranch(worktreePath, branch.Ref, newBranchName); err != nil {
+				return fmt.Errorf("creating worktree: %w", err)
+			}
+
+			// Create and switch to tmux session
+			sessionName := name
+			if worktreeSetup {
+				repoName := filepath.Base(worktreeRoot)
+				sessionName = fmt.Sprintf("%s/%s", repoName, name)
+			}
+
+			fmt.Printf("Creating tmux session: %s\n", sessionName)
+			if err := tmux.CreateSession(sessionName, worktreePath); err != nil {
+				return fmt.Errorf("creating tmux session: %w", err)
+			}
+			return tmux.OpenSession(sessionName, worktreePath)
+
+		} else {
+			// No local branch exists - allow detached HEAD or new branch
+			var createNew bool
+			confirm := &survey.Confirm{
+				Message: fmt.Sprintf("Create new branch from %s?", branch.Name),
+				Default: true,
+			}
+			if err := survey.AskOne(confirm, &createNew); err != nil {
+				return fmt.Errorf("confirm: %w", err)
+			}
+
+			var name string
+			prompt := &survey.Input{
+				Message: "Worktree name:",
+				Default: baseName,
+			}
+			if err := survey.AskOne(prompt, &name); err != nil {
+				return fmt.Errorf("prompt: %w", err)
+			}
+			if name == "" {
+				fmt.Println("Cancelled")
+				return nil
+			}
+
+			worktreePath := filepath.Join(worktreeRoot, name)
+			fmt.Printf("Creating worktree at %s\n", worktreePath)
+
+			if createNew {
+				// Create new branch with same name as base
+				if err := git.CreateWorktreeAndBranch(worktreePath, branch.Ref, baseName); err != nil {
+					return fmt.Errorf("creating worktree: %w", err)
+				}
+
+				// Session name
+				sessionName := name
+				if worktreeSetup {
+					repoName := filepath.Base(worktreeRoot)
+					sessionName = fmt.Sprintf("%s/%s", repoName, name)
+				}
+
+				fmt.Printf("Creating tmux session: %s\n", sessionName)
+				if err := tmux.CreateSession(sessionName, worktreePath); err != nil {
+					return fmt.Errorf("creating tmux session: %w", err)
+				}
+				return tmux.OpenSession(sessionName, worktreePath)
+
+			} else {
+				// Use remote branch directly (detached HEAD)
+				if err := git.CreateWorktree(worktreePath, branch.Ref); err != nil {
+					return fmt.Errorf("creating worktree: %w", err)
+				}
+
+				// Session name
+				sessionName := name
+				if worktreeSetup {
+					repoName := filepath.Base(worktreeRoot)
+					sessionName = fmt.Sprintf("%s/%s", repoName, name)
+				}
+
+				fmt.Printf("Creating tmux session: %s\n", sessionName)
+				if err := tmux.CreateSession(sessionName, worktreePath); err != nil {
+					return fmt.Errorf("creating tmux session: %w", err)
+				}
+				return tmux.OpenSession(sessionName, worktreePath)
+			}
+		}
+	} else {
+		// Local branch - original behavior
+		// Ask for worktree name
+		defaultName := branch.Name
+		var name string
 		prompt := &survey.Input{
-			Message: "New branch name:",
-			Default: name,
+			Message: "Worktree name:",
+			Default: defaultName,
 		}
-		if err := survey.AskOne(prompt, &newName); err != nil {
-			return fmt.Errorf("new branch: %w", err)
+		if err := survey.AskOne(prompt, &name); err != nil {
+			return fmt.Errorf("prompt: %w", err)
 		}
-		if newName == "" {
+		if name == "" {
 			fmt.Println("Cancelled")
 			return nil
 		}
 
-		useBranch = newName
-		if err := git.CreateWorktreeAndBranch(worktreePath, branch.Ref, useBranch); err != nil {
-			return fmt.Errorf("creating worktree: %w", err)
+		// Confirm or ask for new branch
+		var createNew bool
+		confirm := &survey.Confirm{
+			Message: fmt.Sprintf("Create new branch from %s?", branch.Name),
+			Default: false,
 		}
-	} else {
-		if err := git.CreateWorktree(worktreePath, useBranch); err != nil {
-			return fmt.Errorf("creating worktree: %w", err)
+		if err := survey.AskOne(confirm, &createNew); err != nil {
+			return fmt.Errorf("confirm: %w", err)
 		}
-	}
 
-	// Session name
-	sessionName := name
-	if worktreeSetup {
-		repoName := filepath.Base(worktreeRoot)
-		sessionName = fmt.Sprintf("%s/%s", repoName, name)
-	}
+		useBranch := branch.Name
+		worktreePath := filepath.Join(worktreeRoot, name)
+		fmt.Printf("Creating worktree at %s\n", worktreePath)
 
-	// Create and switch to tmux session
-	fmt.Printf("Creating tmux session: %s\n", sessionName)
-	if err := tmux.CreateSession(sessionName, worktreePath); err != nil {
-		return fmt.Errorf("creating tmux session: %w", err)
-	}
+		if createNew {
+			var newName string
+			prompt := &survey.Input{
+				Message: "New branch name:",
+				Default: name,
+			}
+			if err := survey.AskOne(prompt, &newName); err != nil {
+				return fmt.Errorf("new branch: %w", err)
+			}
+			if newName == "" {
+				fmt.Println("Cancelled")
+				return nil
+			}
 
-	return tmux.OpenSession(sessionName, worktreePath)
+			useBranch = newName
+			if err := git.CreateWorktreeAndBranch(worktreePath, branch.Ref, useBranch); err != nil {
+				return fmt.Errorf("creating worktree: %w", err)
+			}
+		} else {
+			if err := git.CreateWorktree(worktreePath, useBranch); err != nil {
+				return fmt.Errorf("creating worktree: %w", err)
+			}
+		}
+
+		// Session name
+		sessionName := name
+		if worktreeSetup {
+			repoName := filepath.Base(worktreeRoot)
+			sessionName = fmt.Sprintf("%s/%s", repoName, name)
+		}
+
+		// Create and switch to tmux session
+		fmt.Printf("Creating tmux session: %s\n", sessionName)
+		if err := tmux.CreateSession(sessionName, worktreePath); err != nil {
+			return fmt.Errorf("creating tmux session: %w", err)
+		}
+
+		return tmux.OpenSession(sessionName, worktreePath)
+	}
 }
 
 func sessionPrefix() string {

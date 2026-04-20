@@ -121,7 +121,11 @@ func Strip(s string) string {
 		result.WriteByte(s[i])
 		i++
 	}
-	return result.String()
+	out := result.String()
+	for _, icon := range []string {IconTree, IconBolt, IconPlus, IconFolder, IconTrash, IconCheck, IconCross} {
+		out = strings.ReplaceAll(out, icon, "")
+	}
+	return out
 }
 
 // Icons
