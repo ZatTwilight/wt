@@ -253,6 +253,21 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("getting branches: %w", err)
 	}
+	longestName := 20
+	for _, b := range branches {
+		if len(b.Name) > longestName {
+			longestName = len(b.Name)
+		}
+	}
+	for _, wt := range filteredWorktrees {
+		name := filepath.Base(wt.Path)
+		if len(name) > longestName {
+			longestName = len(name)
+		}
+	}
+	if longestName > 20 {
+		longestName = longestName + 5
+	}
 
 	// Build fzf input
 	var lines bytes.Buffer
@@ -273,7 +288,7 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 			if session != "" {
 				displayName = style.BoldCyan(name)
 			}
-			fmt.Fprintf(&lines, "%s  %s  %s\n", style.Green(style.IconTree), style.PadRight(displayName, 20), style.Gray("("+branch+")"))
+			fmt.Fprintf(&lines, "%s  %s  %s\n", style.Green(style.IconTree), style.PadRight(displayName, longestName), style.Gray("("+branch+")"))
 		}
 	}
 
@@ -297,7 +312,7 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 			if strings.HasPrefix(b.Ref, "refs/remotes/") {
 				branchType = "remote"
 			}
-			fmt.Fprintf(&lines, "%s  %s  %s%s\n", style.Yellow(style.IconBolt), style.PadRight(b.Name, 20), style.Gray("("+b.Ref+")"), style.Gray("["+branchType+"]"))
+			fmt.Fprintf(&lines, "%s  %s  %s%s\n", style.Yellow(style.IconBolt), style.PadRight(b.Name, longestName), style.Gray("("+b.Ref+")"), style.Gray("["+branchType+"]"))
 		}
 	}
 
