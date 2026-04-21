@@ -1,17 +1,18 @@
 package cmd
 
 import (
-	"slices"
 	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/AlecAivazis/survey/v2"
+	"github.com/ZatTwilight/wt/config"
 	"github.com/ZatTwilight/wt/git"
 	"github.com/ZatTwilight/wt/style"
 	"github.com/ZatTwilight/wt/tmux"
@@ -366,7 +367,7 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 	// Must be a branch
 	for _, b := range branches {
 		expected := fmt.Sprintf("%s (%s)", b.Name, b.Ref)
-		if strings.HasPrefix(strings.TrimSpace(selected), expected)|| strings.TrimSpace(selected) == b.Name {
+		if strings.HasPrefix(strings.TrimSpace(selected), expected) || strings.TrimSpace(selected) == b.Name {
 			return createFromBranch(b, existingBranches)
 		}
 	}
@@ -825,4 +826,18 @@ func escapeForShell(s string) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\")
 	s = strings.ReplaceAll(s, "'", "'\\''")
 	return s
+}
+
+// getWorktreeRootAndSave wraps git.GetWorktreeRoot and saves the root for fallback
+func getWorktreeRootAndSave() (string, error) {
+	root, err := git.GetWorktreeRoot()
+	if err != nil {
+		return "", err
+	}
+	// Save parent dir of .git as the worktree root
+	if strings.HasSuffix(root, "/.bare") || strings.HasSuffix(root, "/.git") {
+		root = filepath.Dir(root)
+	}
+	config.SaveRoot(root)
+	return root, nil
 }
