@@ -103,6 +103,36 @@ func PadRight(s string, width int) string {
 	return lipgloss.NewStyle().Width(width).Render(s)
 }
 
+// Truncate shortens a string to fit within `maxWidth` visible columns, adding "…" if truncated
+func Truncate(s string, maxWidth int) string {
+	if Width(s) <= maxWidth {
+		return s
+	}
+	// Account for the ellipsis width
+	ellipsis := "…"
+	ellipsisWidth := Width(ellipsis)
+	targetWidth := maxWidth - ellipsisWidth
+	if targetWidth <= 0 {
+		return ellipsis
+	}
+
+	// Strip ANSI to measure, then rebuild with truncation
+	stripped := Strip(s)
+	if len(stripped) <= targetWidth {
+		return s
+	}
+
+	// Find the byte position to truncate at
+	truncated := stripped[:targetWidth]
+	return truncated + ellipsis
+}
+
+// FormatName combines Truncate + PadRight for consistent display columns
+func FormatName(s string, width int) string {
+	truncated := Truncate(s, width)
+	return PadRight(truncated, width)
+}
+
 // Strip removes all ANSI escape codes
 func Strip(s string) string {
 	var result strings.Builder
@@ -122,7 +152,7 @@ func Strip(s string) string {
 		i++
 	}
 	out := result.String()
-	for _, icon := range []string {IconTree, IconBolt, IconPlus, IconFolder, IconTrash, IconCheck, IconCross} {
+	for _, icon := range []string{IconTree, IconBolt, IconPlus, IconFolder, IconTrash, IconCheck, IconCross} {
 		out = strings.ReplaceAll(out, icon, "")
 	}
 	return out
@@ -130,8 +160,8 @@ func Strip(s string) string {
 
 // Icons
 const (
-	IconTree   = " " // Nerd Font tree
-	IconBolt   = " "     // ⚡
+	IconTree   = " "         // Nerd Font tree
+	IconBolt   = " "         // ⚡
 	IconPlus   = "\u2795"     // ➕
 	IconFolder = "\U0001F5C2" // 🗂
 	IconTrash  = "\U0001F5D1" // 🗑
