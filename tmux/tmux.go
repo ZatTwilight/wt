@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/ZatTwilight/wt/sesh"
 )
 
 // HasSession checks if a tmux session exists
@@ -16,6 +18,11 @@ func HasSession(name string) bool {
 
 // CreateSession creates a new detached tmux session
 func CreateSession(name, path string) error {
+	if sesh.IsInstalled() {
+		// sesh handles session creation in OpenSession
+		return nil
+	}
+
 	cmd := exec.Command("tmux", "new-session", "-d", "-s", name, "-c", path)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -71,6 +78,11 @@ func ListSessions() ([]string, error) {
 	return sessions, nil
 }
 
+// KillSession kills a tmux session by name.
+func KillSession(name string) {
+	exec.Command("tmux", "kill-session", "-t", name).Run()
+}
+
 // FindSession finds a session by name pattern
 func FindSession(pattern string) (string, error) {
 	sessions, err := ListSessions()
@@ -106,6 +118,13 @@ func SessionNameFromPath(path string) string {
 
 // OpenSession opens or switches to a session at the given path
 func OpenSession(name, path string) error {
+	if sesh.IsInstalled() {
+		if err := sesh.Connect(path); err == nil {
+			return nil
+		}
+		// fall through to tmux on sesh error
+	}
+
 	// Check if session exists
 	if !HasSession(name) {
 		if err := CreateSession(name, path); err != nil {

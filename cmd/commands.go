@@ -351,8 +351,7 @@ func runInteractive(cmd *cobra.Command, args []string) error {
 			}
 			if session != "" {
 				fmt.Printf("Killing tmux session: %s\n", session)
-				localCmd := exec.Command("tmux", "kill-session", "-t", session)
-				localCmd.Run() // ignore error
+				tmux.KillSession(session)
 				runInteractive(cmd, args)
 				return nil
 			}
@@ -403,8 +402,7 @@ func deleteWorktree(wt *git.Worktree) error {
 	}
 	if tmux.HasSession(sessionName) {
 		fmt.Printf("Killing tmux session: %s\n", sessionName)
-		cmd := exec.Command("tmux", "kill-session", "-t", sessionName)
-		cmd.Run() // ignore error
+		tmux.KillSession(sessionName)
 	}
 
 	// Remove the worktree
