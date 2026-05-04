@@ -13,7 +13,7 @@ import (
 func Fzf(prompt string, opts ...string) (string, error) {
 	args := append([]string{
 		"--prompt", prompt,
-		"--height", "50%",
+		"--height", "100%",
 		"--border-label", " worktree ",
 	}, opts...)
 
@@ -36,7 +36,7 @@ func Fzf(prompt string, opts ...string) (string, error) {
 func FzfMulti(prompt string, opts ...string) ([]string, error) {
 	args := append([]string{
 		"--prompt", prompt,
-		"--height", "50%",
+		"--height", "100%",
 		"--border-label", " worktree ",
 		"--multi",
 	}, opts...)
@@ -64,7 +64,7 @@ func FzfMulti(prompt string, opts ...string) ([]string, error) {
 // PickWorktree displays worktrees for fuzzy selection, returns name and path
 func PickWorktree(worktrees []string) (name, path string, err error) {
 	input := strings.Join(worktrees, "\n")
-	cmd := exec.Command("fzf", "--prompt", "Switch> ", "--height", "50%")
+	cmd := exec.Command("fzf", "--prompt", "Switch> ", "--height", "100%")
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stdout = os.Stdout
 
@@ -81,7 +81,7 @@ func PickBranch(branches []string) (string, error) {
 	input := strings.Join(branches, "\n")
 	cmd := exec.Command("fzf",
 		"--prompt", "Branch> ",
-		"--height", "50%",
+		"--height", "100%",
 		"--border-label", " branches ",
 		"--preview", "git log --oneline -10 {1} 2>/dev/null || echo 'no commits'",
 	)
@@ -105,7 +105,7 @@ func PickWithDefault(prompt, defaultVal string, items []string) (string, error) 
 	input := strings.Join(items, "\n")
 	args := []string{
 		"--prompt", prompt,
-		"--height", "50%",
+		"--height", "100%",
 		"--query", defaultVal,
 	}
 	cmd := exec.Command("fzf", args...)

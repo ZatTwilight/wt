@@ -423,6 +423,47 @@ func deleteWorktree(wt *git.Worktree) error {
 
 // Helper functions
 
+// fzfBaseArgs returns the fzf binary name and args depending on the environment.
+// - Plain terminal: fzf with 60% height and border
+// - Tmux regular pane: fzf-tmux centered popup with 60% height and border
+// - Tmux popup: fzf with no height flag, fills popup via alternate screen
+func fzfBaseArgs(prompt string, extra ...string) (string, []string) {
+	// Env var override for tmux popup detection (works on all tmux versions)
+	if os.Getenv("WT_POPUP") == "1" {
+		// Inside tmux popup: fill the pane, no borders, override any FZF_DEFAULT_OPTS defaults
+		args := []string{
+			"--prompt", prompt,
+			"--height", "100%",
+			"--border=none",
+			"--layout=reverse",
+		}
+		return "fzf", append(args, extra...)
+	}
+
+	// Plain terminal: inline height with border
+	if os.Getenv("TMUX") == "" {
+		args := []string{"--prompt", prompt, "--height", "60%", "--border-label", "  wt  "}
+		return "fzf", append(args, extra...)
+	}
+
+	// Tmux: try #{popup} format (tmux 3.3+)
+	out, err := exec.Command("tmux", "display-message", "-p", "#{popup}").Output()
+	if err == nil && strings.TrimSpace(string(out)) == "1" {
+		// Inside a tmux popup: fill the pane, no borders
+		args := []string{
+			"--prompt", prompt,
+			"--height", "100%",
+			"--border=none",
+			"--layout=reverse",
+		}
+		return "fzf", append(args, extra...)
+	}
+
+	// Tmux regular pane: use fzf-tmux centered popup
+	args := []string{"-w", "80%", "-h", "60%", "--layout=reverse", "--prompt", prompt, "--border-label", "  wt  "}
+	return "fzf-tmux", append(args, extra...)
+}
+
 func runFzf(items []string, prompt string) (string, error) {
 	if len(items) == 0 {
 		return "", nil
@@ -433,21 +474,11 @@ func runFzf(items []string, prompt string) (string, error) {
 	defer cancel()
 
 	var buf bytes.Buffer
-	var runErr error
-
-	if os.Getenv("TMUX") != "" {
-		cmd := exec.CommandContext(ctx, "fzf-tmux", "-w", "80%", "-h", "60%",
-			"--prompt", prompt, "--border-label", "  wt  ")
-		cmd.Stdin = strings.NewReader(input)
-		cmd.Stdout = &buf
-		runErr = cmd.Run()
-	} else {
-		cmd := exec.CommandContext(ctx, "bash", "-c",
-			fmt.Sprintf("fzf --prompt '%s' --height 60%% --border-label ' wt ' <<< %s",
-				prompt, escapeForShell(input)))
-		cmd.Stdout = &buf
-		runErr = cmd.Run()
-	}
+	name, args := fzfBaseArgs(prompt)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = strings.NewReader(input)
+	cmd.Stdout = &buf
+	runErr := cmd.Run()
 
 	if runErr != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -785,20 +816,17 @@ func runFzfStyledResult(input string, prompt string) (selection string, key stri
 	defer cancel()
 
 	var buf bytes.Buffer
-	var runErr error
-
-	cmd := exec.CommandContext(ctx, "fzf",
+	name, args := fzfBaseArgs(prompt,
 		"--bind", "enter:accept-or-print-query",
 		"--expect", "ctrl-d",
 		"--expect", "ctrl-x",
-		"--prompt", prompt,
-		"--border-label", "  wt  ",
 		"--ansi",
 		"--header", style.Dim(style.Magenta("ctrl-d"))+style.Dim(": delete worktree ")+style.Dim(style.Magenta("ctrl-x"))+style.Dim(": kill session"),
 	)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stdout = &buf
-	runErr = cmd.Run()
+	runErr := cmd.Run()
 
 	if runErr != nil {
 		if ctx.Err() == context.DeadlineExceeded {
